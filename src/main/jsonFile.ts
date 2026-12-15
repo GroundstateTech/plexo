@@ -1,4 +1,5 @@
-import { readFile, rename, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { open, readFile, rename, rm } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 const writeChains = new Map<string, Promise<unknown>>()
@@ -38,16 +39,31 @@ async function renameWithRetry(from: string, to: string): Promise<void> {
 
 /** Read-modify-write, queued per file so two quick saves can't drop each other's change, and
  * written via a temp file + rename so a crash mid-write can't leave a half-written file (which
- * would read back as corrupt and wipe every saved value). The temp name is per process, so a
- * second running instance can't truncate it mid-rename. */
+ * would read back as corrupt and wipe every saved value). Each save owns an exclusive temporary file. */
 export function updateJson(path: string, update: (current: unknown) => unknown): Promise<void> {
   const next = (writeChains.get(path) ?? Promise.resolve())
     .catch(() => {})
     .then(async () => {
       const value = update(await readJsonNow(path))
-      const temporaryPath = `${path}.${process.pid}.tmp`
-      await writeFile(temporaryPath, JSON.stringify(value, null, 2), 'utf-8')
-      await renameWithRetry(temporaryPath, path)
+      const serialized = JSON.stringify(value, null, 2)
+      if (serialized === undefined) throw new TypeError('Missing JSON value')
+      const temporaryPath = `${path}.${randomUUID()}.tmp`
+      const file = await open(temporaryPath, 'wx', 0o600)
+      try {
+        try {
+          await file.writeFile(serialized, 'utf-8')
+          await file.sync()
+        } finally {
+          await file.close()
+        }
+        await renameWithRetry(temporaryPath, path)
+      } catch (error) {
+        await rm(temporaryPath, { force: true }).catch(() => {})
+        throw error
+      }
+    })
+    .finally(() => {
+      if (writeChains.get(path) === next) writeChains.delete(path)
     })
   writeChains.set(path, next)
   return next
